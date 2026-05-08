@@ -345,7 +345,7 @@ describe('debug-pg auth and dispatch', () => {
     )
   })
 
-  test('emits structured log on 503 (key unset)', async () => {
+  test('emits structured log on 503 with full request fingerprint', async () => {
     delete process.env.LLAMA_INTERNAL_ROUTE_KEY
     const handlers = captureHandlers()
     const res = makeRes()
@@ -354,12 +354,30 @@ describe('debug-pg auth and dispatch', () => {
       path: '/sub_internal/debug-pg/foo',
       headers: { 'x-internal-secret': 'anything' },
       query: {},
+      ip: '198.51.100.42',
     }, res)
     expect(res.statusCode).toBe(503)
     expect(mockedLog).toHaveBeenCalledWith(
       'debug-pg disabled - LLAMA_INTERNAL_ROUTE_KEY unset',
-      expect.objectContaining({ path: '/sub_internal/debug-pg/foo' })
+      expect.objectContaining({ ip: '198.51.100.42', path: '/sub_internal/debug-pg/foo', method: 'DELETE' })
     )
+  })
+
+  test('does not truncate keys containing the literal "debug-pg"', async () => {
+    // Earlier impl used fullPath.split('debug-pg')[1], which silently dropped
+    // any suffix after a second occurrence. indexOf+slice on the FIRST match
+    // preserves the full key.
+    process.env.LLAMA_INTERNAL_ROUTE_KEY = 'expected'
+    const handlers = captureHandlers()
+    const res = makeRes()
+    await handlers['DELETE /debug-pg/*']({
+      method: 'DELETE',
+      path: '/sub_internal/debug-pg/foo/debug-pg-cache/bar',
+      headers: { 'x-internal-secret': 'expected' },
+      query: {},
+    }, res)
+    expect(res.statusCode).toBe(200)
+    expect(mockedDelete).toHaveBeenCalledWith('/foo/debug-pg-cache/bar')
   })
 
   test('does not log on successful request', async () => {

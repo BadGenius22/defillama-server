@@ -50,16 +50,17 @@ export function setInternalRoutes(router: HyperExpress.Router, _routerBasePath: 
 
   async function debugHandler(req: any, res: any) {
     const fullPath = req.path;
-    // NOTE: relies on the route prefix being unique within the URL. If a cache
-    // key ever contained the literal substring "debug-pg", this would truncate.
-    // Cache keys come from internal code today, so the risk is theoretical.
-    const routerPath = fullPath.split('debug-pg')[1];
+    // Slice on the FIRST occurrence of the route marker so cache keys that
+    // happen to contain the substring "debug-pg" are not truncated.
+    const marker = '/debug-pg'
+    const idx = fullPath.indexOf(marker)
+    const routerPath = idx >= 0 ? fullPath.slice(idx + marker.length) : undefined
     const rawSecret = req.headers['x-internal-secret'] ?? req.query['x-internal-secret']
     const secretKey = typeof rawSecret === 'string' ? rawSecret : undefined
 
     const internalSecret = process.env.LLAMA_INTERNAL_ROUTE_KEY
     if (!internalSecret) {
-      log('debug-pg disabled - LLAMA_INTERNAL_ROUTE_KEY unset', { path: fullPath })
+      log('debug-pg disabled - LLAMA_INTERNAL_ROUTE_KEY unset', { ip: req.ip, path: fullPath, method: req.method })
       return errorResponse(res, 'Internal route disabled', { statusCode: 503 })
     }
     if (!secretKey || !constantTimeEqual(secretKey, internalSecret)) {
