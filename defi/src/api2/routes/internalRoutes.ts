@@ -1,11 +1,47 @@
 
-import { deleteFromPGCache, } from "../cache/file-cache";
+import { timingSafeEqual } from "crypto";
+import { log } from "@defillama/sdk";
+import { deleteFromPGCache, readFromPGCache, } from "../cache/file-cache";
 import * as HyperExpress from "hyper-express";
 import { errorResponse } from "./utils";
 import { clearDimensionsCacheV2 } from "../utils/dimensionsUtils";
 
+export class PathError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PathError'
+  }
+}
 
-const INTERNAL_SECRET_KEY = process.env.LLAMA_INTERNAL_ROUTE_KEY ?? process.env.LLAMA_PRO_API2_SECRET_KEY ?? process.env.API2_SUBPATH
+const MAX_CACHE_KEY_LENGTH = 1024
+
+// Reject empty keys, absolute paths, and `..` traversal segments before passing
+// the raw debug-pg suffix to file-cache helpers. Returns a slash-prefixed key
+// for compatibility with `deleteFromPGCache`'s existing `key.split('/')` logic.
+export function safeCacheKey(raw: string | undefined): string {
+  if (!raw) throw new PathError('empty cache key')
+  const stripped = raw.replace(/^\/+/, '')
+  if (!stripped) throw new PathError('empty cache key')
+  if (stripped.length > MAX_CACHE_KEY_LENGTH) throw new PathError('cache key too long')
+  if (stripped.includes('\0')) throw new PathError('invalid cache key')
+  if (/^[a-zA-Z]:[\\/]/.test(stripped) || stripped.startsWith('\\')) throw new PathError('absolute path not allowed')
+  const segments = stripped.split('/')
+  for (const seg of segments) {
+    if (seg === '' || seg === '..' || seg === '.') throw new PathError('unsafe path segment')
+  }
+  return '/' + stripped
+}
+
+// Constant-time string comparison to avoid timing oracles on the internal secret.
+// Length leak (early-return on length mismatch) is acceptable: secret length is
+// operator-controlled via env var, not attacker-controlled.
+const utf8 = new TextEncoder()
+export function constantTimeEqual(a: string, b: string): boolean {
+  const ab = utf8.encode(a)
+  const bb = utf8.encode(b)
+  if (ab.length !== bb.length) return false
+  return timingSafeEqual(ab, bb)
+}
 
 export function setInternalRoutes(router: HyperExpress.Router, _routerBasePath: string) {
 
@@ -14,25 +50,45 @@ export function setInternalRoutes(router: HyperExpress.Router, _routerBasePath: 
 
   async function debugHandler(req: any, res: any) {
     const fullPath = req.path;
+    // NOTE: relies on the route prefix being unique within the URL. If a cache
+    // key ever contained the literal substring "debug-pg", this would truncate.
+    // Cache keys come from internal code today, so the risk is theoretical.
     const routerPath = fullPath.split('debug-pg')[1];
-    const secretKey = req.headers['x-internal-secret'] ?? req.query['x-internal-secret']
+    const rawSecret = req.headers['x-internal-secret'] ?? req.query['x-internal-secret']
+    const secretKey = typeof rawSecret === 'string' ? rawSecret : undefined
+
+    const internalSecret = process.env.LLAMA_INTERNAL_ROUTE_KEY
+    if (!internalSecret) {
+      log('debug-pg disabled - LLAMA_INTERNAL_ROUTE_KEY unset', { path: fullPath })
+      return errorResponse(res, 'Internal route disabled', { statusCode: 503 })
+    }
+    if (!secretKey || !constantTimeEqual(secretKey, internalSecret)) {
+      log('debug-pg auth fail', { ip: req.ip, path: fullPath, method: req.method })
+      return errorResponse(res, 'Unauthorized', { statusCode: 401 })
+    }
+
     try {
-
-      if (process.env.API2_SKIP_SUBPATH === 'true')
-        if (!secretKey || secretKey !== INTERNAL_SECRET_KEY) throw new Error('Unauthorized')
-
       switch (req.method) {
+        case 'GET': {
+          const key = safeCacheKey(routerPath)
+          const data = await readFromPGCache(key)
+          if (data === null || data === undefined) return errorResponse(res, 'Not found', { statusCode: 404 })
+          return res.json(data)
+        }
         case 'DELETE':
           if (routerPath === '/clear-dimensions-cache') {
             await clearDimensionsCacheV2()
-          } else
-            await deleteFromPGCache(routerPath)
+          } else {
+            const key = safeCacheKey(routerPath)
+            await deleteFromPGCache(key)
+          }
           return res.json({ success: true })
         default:
-          throw new Error('Unsupported method')
+          return errorResponse(res, 'Unsupported method', { statusCode: 405 })
       }
     } catch (e) {
-      console.error(e);
+      if (e instanceof PathError) return errorResponse(res, e.message, { statusCode: 400 })
+      log('debug-pg unexpected error', { message: (e as any)?.message, path: fullPath })
       return errorResponse(res, 'Internal server error', { statusCode: 500 })
     }
   }
