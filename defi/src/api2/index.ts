@@ -6,6 +6,7 @@ import { initializeTVLCacheDB } from "./db";
 import setTvlRoutes from "./routes";
 import { setInternalRoutes } from './routes/internalRoutes';
 import { RUN_TYPE } from "./utils";
+import { isProRequest } from './utils/proAuth';
 import './utils/failOnError';
 
 const webserver = new HyperExpress.Server()
@@ -14,8 +15,6 @@ const port = +(process.env.PORT ?? 5001)
 const skipSubPath = process.env.API2_SKIP_SUBPATH === 'true'
 
 if (!skipSubPath && !process.env.API2_SUBPATH) throw new Error('Missing API2_SUBPATH env var')
-const PRO_SECRET_KEY = process.env.LLAMA_PRO_API2_SECRET_KEY ?? process.env.API2_SUBPATH
-// const LLAMA_INTERNAL_API_KEY = process.env.LLAMA_INTERNAL_API_KEY ?? process.env.API2_SUBPATH
 
 async function main() {
   console.time('Api Server init')
@@ -24,8 +23,7 @@ async function main() {
     res.append('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS');
     res.append('Access-Control-Allow-Headers', '*');
 
-    (req as any).isProRequest = req.headers['x-llama-pro-key'] === PRO_SECRET_KEY || req.query['x-llama-pro-key'] === PRO_SECRET_KEY;
-    // (req as any).isInternalRequest = skipSubPath || req.headers['x-llama-internal-key'] === LLAMA_INTERNAL_API_KEY || req.query['llama_internal_key'] === LLAMA_INTERNAL_API_KEY;
+    (req as any).isProRequest = isProRequest(req);
 
     next();
   });
